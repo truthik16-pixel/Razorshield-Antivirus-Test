@@ -1,0 +1,377 @@
+import os 
+import sys
+import json
+import time
+import math
+import hashlib
+import getpass
+from pathlib import Path
+import pyttsx3 # type: ignore
+import psutil # type: ignore
+import winreg
+
+# razorshield_chatbot.py
+# Minimal TTS chatbot + simple adaptive profile + non-destructive local "threat scan" heuristics.
+# Intended as a safe prototype: it only reports suspicious findings, does not modify or delete anything.
+
+
+# Optional dependencies
+try:
+    pass
+except Exception as e:
+    print("Missing dependencies. Install with: pip install pyttsx3 psutil")
+    raise
+
+# Windows-only registry access for startup checks
+IS_WINDOWS = sys.platform.startswith("win")
+if IS_WINDOWS:
+    try:
+        pass
+    except Exception:
+        winreg = None
+
+HOME = Path.home()
+CONFIG_PATH = Path(__file__).with_suffix(".config.json")
+SAMPLE_READ = 1024 * 64  # 64KB sample for entropy/hash
+
+SUSPICIOUS_EXTS = {".exe", ".dll", ".scr", ".msi", ".ps1", ".bat", ".cmd", ".vbs", ".js", ".com"}
+TEMP_DIRS = {os.getenv("TEMP", ""), os.getenv("TMP", ""), str(Path.home() / "AppData" / "Local" / "Temp")}
+ENTROPY_THRESHOLD = 7.5
+
+engine = pyttsx3.init()
+engine.setProperty("volume", 0.9)
+
+def speak(text):
+    engine.say(text)
+    engine.runAndWait()
+
+def load_config():
+    if CONFIG_PATH.exists():
+        try:
+            return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+def save_config(cfg):
+    CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+def adapt_voice(cfg):
+    # simple adaptation: faster if user prefers quick replies or if CPU low
+    base_rate = cfg.get("voice_rate", 150)
+    try:
+        cpu = psutil.cpu_percent(interval=0.1)
+    except Exception:
+        cpu = 10.0
+    rate = int(base_rate * (1.0 + (cpu / 200.0)))
+    engine.setProperty("rate", rate)
+    cfg["voice_rate"] = base_rate
+    return cfg
+
+def sha256_of_sample(path):
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            data = f.read(SAMPLE_READ)
+            h.update(data)
+    except Exception:
+        return None
+    return h.hexdigest()
+
+def entropy_of_sample(path):
+    try:
+        with open(path, "rb") as f:
+            data = f.read(SAMPLE_READ)
+            if not data:
+                return 0.0
+            freq = [0] * 256
+            for b in data:
+                freq[b] += 1
+            ent = 0.0
+            l = len(data)
+            for c in freq:
+                if c:
+                    p = c / l
+                    ent -= p * math.log2(p)
+            return ent
+    except Exception:
+        return 0.0
+
+def looks_random_name(name):
+    # heuristic: long hex-like sequences or lots of different char classes
+    name = name.lower()
+    if len(name) >= 16 and sum(c in "0123456789abcdef" for c in name) >= len(name) * 0.6:
+        return True
+    distinct = len(set(name))
+    return distinct > max(8, len(name) * 0.6)
+
+def scan_files(paths, limit_files=1000):
+    findings = []
+    scanned = 0
+    for root in paths:
+        for dirpath, dirnames, filenames in os.walk(root):
+            for fn in filenames:
+                if scanned >= limit_files:
+                    return findings, scanned
+                scanned += 1
+                p = Path(dirpath) / fn
+                try:
+                    ext = p.suffix.lower()
+                    sample_hash = sha256_of_sample(p)
+                    ent = entropy_of_sample(p)
+                except Exception:
+                    continue
+                suspicious_reasons = []
+                if ext in SUSPICIOUS_EXTS:
+                    suspicious_reasons.append(f"executable extension {ext}")
+                if ent >= ENTROPY_THRESHOLD:
+                    suspicious_reasons.append(f"high entropy ({ent:.2f})")
+                if looks_random_name(fn):
+                    suspicious_reasons.append("random-looking filename")
+                # recent creation in user dirs
+                try:
+                    ctime = p.stat().st_ctime
+                    if time.time() - ctime < 60 * 60 * 24 and suspicious_reasons:
+                        suspicious_reasons.append("recently created")
+                except Exception:
+                    pass
+                if suspicious_reasons:
+                    findings.append({
+                        "path": str(p),
+                        "hash_sample": sample_hash,
+                        "entropy": round(ent, 3),
+                        "reasons": suspicious_reasons
+                    })
+    return findings, scanned
+
+def scan_processes():
+    findings = []
+    try:
+        for proc in psutil.process_iter(attrs=["pid", "name", "exe", "cmdline", "username"]):
+            info = proc.info
+            exe = info.get("exe") or ""
+            name = info.get("name") or ""
+            pid = info.get("pid")
+            reasons = []
+            if not exe:
+                reasons.append("no executable path reported")
+            else:
+                exe_lower = exe.lower()
+                if any(temp.lower() in exe_lower for temp in TEMP_DIRS if temp):
+                    reasons.append("running from temp directory")
+            if reasons:
+                findings.append({
+                    "pid": pid,
+                    "name": name,
+                    "exe": exe,
+                    "reasons": reasons
+                })
+    except Exception:
+        pass
+    return findings
+
+def scan_startup():
+    results = []
+    # Startup folders
+    try:
+        if IS_WINDOWS:
+            appdata = os.getenv("APPDATA", "")
+            paths = []
+            if appdata:
+                paths.append(Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup")
+            programdata = os.getenv("PROGRAMDATA", "")
+            if programdata:
+                paths.append(Path(programdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup")
+            for p in paths:
+                if p.exists():
+                    for item in p.iterdir():
+                        results.append({"startup_folder": str(p), "entry": str(item)})
+            # Registry Run keys
+            if winreg:
+                run_keys = [
+                    (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run"),
+                    (winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Run"),
+                ]
+                for hive, keypath in run_keys:
+                    try:
+                        with winreg.OpenKey(hive, keypath, 0, winreg.KEY_READ) as key:
+                            i = 0
+                            while True:
+                                try:
+                                    name, val, _ = winreg.EnumValue(key, i)
+                                    results.append({"registry_run": keypath, "name": name, "value": val})
+                                    i += 1
+                                except OSError:
+                                    break
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+    return results
+
+def system_scan(cfg):
+    user = getpass.getuser()
+    home = str(Path.home())
+    scan_paths = [
+        str(Path.home() / "Downloads"),
+        str(Path.home() / "Desktop"),
+        str(Path.home() / "Documents"),
+        os.getenv("PROGRAMFILES", ""),
+        os.getenv("PROGRAMFILES(X86)", ""),
+        os.getenv("SYSTEMROOT", ""),
+        os.getenv("LOCALAPPDATA", "")
+    ]
+    scan_paths = [p for p in scan_paths if p]
+    # Deduplicate and ensure existence
+    scan_paths = [p for p in dict.fromkeys(scan_paths) if os.path.exists(p)]
+    file_findings, scanned = scan_files(scan_paths, limit_files=2000)
+    proc_findings = scan_processes()
+    startup_findings = scan_startup()
+    result = {
+        "scanned_paths": scan_paths,
+        "files_scanned_approx": scanned,
+        "file_findings": file_findings,
+        "process_findings": proc_findings,
+        "startup_findings": startup_findings,
+        "timestamp": int(time.time())
+    }
+    cfg.setdefault("last_scan", {})
+    cfg["last_scan"].update({
+        "timestamp": result["timestamp"],
+        "summary": {
+            "files_flagged": len(file_findings),
+            "processes_flagged": len(proc_findings),
+            "startup_entries": len(startup_findings)
+        }
+    })
+    return result, cfg
+
+def short_summary(scan_result):
+    s = scan_result.get("summary", {})
+    return f"{s.get('files_flagged',0)} files, {s.get('processes_flagged',0)} processes, {s.get('startup_entries',0)} startup entries flagged."
+
+def main():
+    cfg = load_config()
+    cfg = adapt_voice(cfg)
+    user_name = cfg.get("user_name") or ""
+    speak("Hello. I am Razorshield assistant. Type 'help' for commands.")
+    print("Razorshield assistant (type 'help' for commands)")
+    while True:
+        try:
+            prompt = f"{user_name or 'User'}> "
+            cmd = input(prompt).strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            speak("Goodbye.")
+            break
+        if not cmd:
+            continue
+        if cmd.lower() in {"exit", "quit"}:
+            speak("Goodbye.")
+            break
+        if cmd.lower() in {"help", "commands"}:
+            h = ("Commands:\n"
+                 "  scan        - run a local heuristic scan (report-only)\n"
+                 "  profile     - show saved profile\n"
+                 "  name <you>  - set your name\n"
+                 "  lastscan    - show last scan summary\n"
+                 "  speak on/off- enable or disable TTS\n"
+                 "  exit        - quit")
+            print(h)
+            speak("Available commands shown.")
+            continue
+        if cmd.startswith("name "):
+            user_name = cmd[len("name "):].strip()
+            cfg["user_name"] = user_name
+            save_config(cfg)
+            out = f"Nice to meet you, {user_name}."
+            print(out)
+            speak(out)
+            continue
+        if cmd.lower() == "profile":
+            print(json.dumps(cfg, indent=2))
+            speak("Profile displayed.")
+            continue
+        if cmd.lower() == "speak off":
+            engine.stop()
+            cfg["tts_enabled"] = False
+            save_config(cfg)
+            print("TTS disabled.")
+            continue
+        if cmd.lower() == "speak on":
+            cfg["tts_enabled"] = True
+            save_config(cfg)
+            print("TTS enabled.")
+            continue
+        if cmd.lower() == "lastscan":
+            last = cfg.get("last_scan", {})
+            if last:
+                t = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(last.get("timestamp", 0)))
+                summary = last.get("summary", {})
+                out = f"Last scan at {t}: {summary.get('files_flagged',0)} files, {summary.get('processes_flagged',0)} processes, {summary.get('startup_entries',0)} startup entries flagged."
+            else:
+                out = "No previous scan recorded."
+            print(out)
+            speak(out)
+            continue
+        if cmd.lower() == "scan":
+            print("Starting heuristic scan (report-only)... This may take a short while.")
+            speak("Starting scan. I will only report findings, not change anything.")
+            result, cfg = system_scan(cfg)
+            save_config(cfg)
+            # Summarize
+            summary = {
+                "files_flagged": len(result["file_findings"]),
+                "processes_flagged": len(result["process_findings"]),
+                "startup_entries": len(result["startup_findings"])
+            }
+            t = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(result["timestamp"]))
+            header = f"Scan completed at {t}. {summary['files_flagged']} files, {summary['processes_flagged']} processes, {summary['startup_entries']} startup entries flagged."
+            print(header)
+            speak(header)
+            if result["file_findings"]:
+                print("\nFlagged files (sample):")
+                for f in result["file_findings"][:10]:
+                    print(f"- {f['path']} | reasons: {', '.join(f['reasons'])} | entropy: {f['entropy']}")
+            if result["process_findings"]:
+                print("\nFlagged processes (sample):")
+                for p in result["process_findings"][:10]:
+                    print(f"- PID {p['pid']} {p['name']} | reasons: {', '.join(p['reasons'])} | exe: {p.get('exe')}")
+            if result["startup_findings"]:
+                print("\nStartup entries (sample):")
+                for s in result["startup_findings"][:10]:
+                    print(f"- {s}")
+            # Save detailed report
+            report_path = Path.cwd() / f"razorshield_scan_{int(time.time())}.json"
+            try:
+                report_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+                print(f"\nDetailed report saved to: {report_path}")
+            except Exception:
+                pass
+            continue
+        # Otherwise treat as simple conversational reply (very lightweight adaptivity)
+        cfg.setdefault("history", [])
+        cfg["history"].append({"timestamp": int(time.time()), "input": cmd})
+        if len(cfg["history"]) > 200:
+            cfg["history"] = cfg["history"][-200:]
+        save_config(cfg)
+        # Simple adaptive reply based on keywords and last scan
+        reply = None
+        low = cmd.lower()
+        if any(k in low for k in ("threat", "virus", "malware", "infect", "suspicious")):
+            last = cfg.get("last_scan", {})
+            if last:
+                reply = "I can run a heuristic scan now. Type 'scan' to begin. My last scan flagged " + short_summary(last)
+            else:
+                reply = "I have no recent scan data. Type 'scan' and I will analyze local files and processes (report-only)."
+        elif any(k in low for k in ("hello", "hi", "hey")):
+            reply = f"Hello {user_name or ''}. Ask me to 'scan' to check for suspicious files or processes."
+        else:
+            # echo with small suggestion
+            reply = "I noted that. If you want a local system check, type 'scan'."
+        print("Assistant:", reply)
+        if cfg.get("tts_enabled", True):
+            speak(reply)
+
+if __name__ == "__main__":
+    main()
