@@ -1,2 +1,2 @@
 # Razorshield-Antivirus-Test
-Note: This is a test, may include issues. This is an antivirus software meant to scan files, 
+Note: This is a test, may include issues. This is an antivirus software meant to scan files, please do not use if you just downloaded a bunch of BIG files, for now, it only supports medium or small files. More updates coming soon. USE AT YOUR OWN RISK! I am not reponsible for missing info. This isn't like Mcafee or that fancy antivirus, this is for small files only!!!!! 
