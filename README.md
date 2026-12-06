@@ -1,23 +1,61 @@
-# Razorshield-Antivirus-Test
-Note: This is a test, may include issues. This is an antivirus software meant to scan files, please do not use if you just downloaded a bunch of BIG files, for now, it only supports medium or small files. More updates coming soon. USE AT YOUR OWN RISK! I am not reponsible for missing info. This isn't like Mcafee or that fancy antivirus, this is for small files only!!!!! 
-The Main File should be the Razorshield Backup file....
+# Razorshield Antivirus Test
 
-## Install and run
+Razorshield is a small, report-only heuristic scanner and assistant. It does
+not remove or modify files and is not a replacement for a reputable antivirus
+product. Its findings are heuristic indicators, not a malware verdict.
 
-On macOS, install the Python dependencies with:
+## Requirements
+
+- Python 3.9 or newer on macOS or Windows.
+- Install the optional speech and process-inspection dependencies:
 
 ```sh
-/usr/bin/python3 -m pip install --user -r "Razorshield Antivirus Backup/requirements.txt"
+python3 -m pip install -r "Razorshield Antivirus Backup/requirements.txt"
 ```
 
-Then start the desktop UI with:
+On Windows, use:
 
-```sh
-/usr/bin/python3 "Razorshield Antivirus Backup/Razorshield Backup"
+```powershell
+py -m pip install -r "Razorshield Antivirus Backup\requirements.txt"
 ```
 
-To use the original terminal interface instead, add `--cli`:
+## Run the browser dashboard
+
+On macOS:
 
 ```sh
-/usr/bin/python3 "Razorshield Antivirus Backup/Razorshield Backup" --cli
+python3 "Razorshield Antivirus Backup/Razorshield Backup"
+```
+
+If you are using the macOS system Python directly, replace `python3` with
+`/usr/bin/python3`.
+
+On Windows:
+
+```powershell
+py "Razorshield Antivirus Backup\Razorshield Backup"
+```
+
+The app serves its dashboard on a random localhost port and attempts to open
+your default browser. Keep the terminal open while using it; press `Ctrl+C` in
+that terminal to stop the app.
+
+The dashboard offers a selected-file scan, a full scan of accessible local
+drives, and a lightweight chatbot. A selected-file scan reads only the first
+64 KB. Full scans may take a long time and can skip protected or inaccessible
+items. Full scan reports are saved as `razorshield_scan_<timestamp>.json` in
+the current working directory.
+
+## Terminal mode
+
+Add `--cli` to use the original terminal assistant:
+
+```sh
+python3 "Razorshield Antivirus Backup/Razorshield Backup" --cli
+```
+
+On Windows:
+
+```powershell
+py "Razorshield Antivirus Backup\Razorshield Backup" --cli
 ```

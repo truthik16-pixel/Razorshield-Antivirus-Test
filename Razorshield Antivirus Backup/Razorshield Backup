@@ -1,14 +1,19 @@
 import argparse
+import base64
 import copy
+import ctypes
+import http.server
+import secrets
+import string
 import os 
-import queue
 import sys
 import json
 import time
 import math
 import hashlib
-import getpass
 import threading
+import urllib.parse
+import webbrowser
 from pathlib import Path
 
 try:
@@ -46,15 +51,21 @@ SUSPICIOUS_EXTS = {".exe", ".dll", ".scr", ".msi", ".ps1", ".bat", ".cmd", ".vbs
 TEMP_DIRS = {os.getenv("TEMP", ""), os.getenv("TMP", ""), str(Path.home() / "AppData" / "Local" / "Temp")}
 ENTROPY_THRESHOLD = 7.5
 
-engine = pyttsx3.init() if pyttsx3 is not None else None
-if engine is not None:
-    engine.setProperty("volume", 0.9)
+engine = None
+
+def get_engine():
+    global engine
+    if engine is None and pyttsx3 is not None:
+        engine = pyttsx3.init()
+        engine.setProperty("volume", 0.9)
+    return engine
 
 def speak(text):
-    if engine is None:
+    speech_engine = get_engine()
+    if speech_engine is None:
         return
-    engine.say(text)
-    engine.runAndWait()
+    speech_engine.say(text)
+    speech_engine.runAndWait()
 
 def load_config():
     if CONFIG_PATH.exists():
@@ -75,39 +86,25 @@ def adapt_voice(cfg):
     except Exception:
         cpu = 10.0
     rate = int(base_rate * (1.0 + (cpu / 200.0)))
-    if engine is not None:
-        engine.setProperty("rate", rate)
+    speech_engine = get_engine()
+    if speech_engine is not None:
+        speech_engine.setProperty("rate", rate)
     cfg["voice_rate"] = base_rate
     return cfg
 
-def sha256_of_sample(path):
-    h = hashlib.sha256()
-    try:
-        with open(path, "rb") as f:
-            data = f.read(SAMPLE_READ)
-            h.update(data)
-    except Exception:
-        return None
-    return h.hexdigest()
-
-def entropy_of_sample(path):
-    try:
-        with open(path, "rb") as f:
-            data = f.read(SAMPLE_READ)
-            if not data:
-                return 0.0
-            freq = [0] * 256
-            for b in data:
-                freq[b] += 1
-            ent = 0.0
-            l = len(data)
-            for c in freq:
-                if c:
-                    p = c / l
-                    ent -= p * math.log2(p)
-            return ent
-    except Exception:
+def entropy_of_data(data):
+    if not data:
         return 0.0
+    freq = [0] * 256
+    for byte in data:
+        freq[byte] += 1
+    entropy = 0.0
+    length = len(data)
+    for count in freq:
+        if count:
+            probability = count / length
+            entropy -= probability * math.log2(probability)
+    return entropy
 
 def looks_random_name(name):
     # heuristic: long hex-like sequences or lots of different char classes
@@ -117,22 +114,69 @@ def looks_random_name(name):
     distinct = len(set(name))
     return distinct > max(8, len(name) * 0.6)
 
-def scan_files(paths, limit_files=1000):
+def scan_file_sample(name, sample, file_size, modified_timestamp=None):
+    extension = Path(name).suffix.lower()
+    entropy = entropy_of_data(sample)
+    reasons = []
+    if extension in SUSPICIOUS_EXTS:
+        reasons.append(f"executable extension {extension}")
+    if entropy >= ENTROPY_THRESHOLD:
+        reasons.append(f"high entropy ({entropy:.2f})")
+    if looks_random_name(name):
+        reasons.append("random-looking filename")
+    if (
+        modified_timestamp is not None
+        and time.time() - modified_timestamp < 60 * 60 * 24
+        and reasons
+    ):
+        reasons.append("recently created")
+    return {
+        "path": name,
+        "size_bytes": file_size,
+        "hash_sample": hashlib.sha256(sample).hexdigest(),
+        "entropy": round(entropy, 3),
+        "reasons": reasons,
+    }
+
+def scan_files(
+    paths,
+    limit_files=1000,
+    stop_event=None,
+    on_progress=None,
+    scan_errors=None,
+):
     findings = []
     scanned = 0
+
+    def record_error(error):
+        if scan_errors is not None:
+            scan_errors["count"] += 1
+            if len(scan_errors["sample"]) < 10:
+                scan_errors["sample"].append(str(error))
+
     for root in paths:
-        for dirpath, dirnames, filenames in os.walk(root):
+        for dirpath, dirnames, filenames in os.walk(root, onerror=record_error):
+            if stop_event is not None and stop_event.is_set():
+                return findings, scanned
             for fn in filenames:
-                if scanned >= limit_files:
+                if limit_files is not None and scanned >= limit_files:
+                    return findings, scanned
+                if stop_event is not None and stop_event.is_set():
                     return findings, scanned
                 scanned += 1
+                if on_progress is not None and scanned % 100 == 0:
+                    on_progress(scanned)
                 p = Path(dirpath) / fn
                 try:
+                    file_stat = p.stat()
+                    with p.open("rb") as file_handle:
+                        sample = file_handle.read(SAMPLE_READ)
                     ext = p.suffix.lower()
-                    sample_hash = sha256_of_sample(p)
-                    ent = entropy_of_sample(p)
-                except Exception:
+                except OSError as exc:
+                    record_error(exc)
                     continue
+                sample_hash = hashlib.sha256(sample).hexdigest()
+                ent = entropy_of_data(sample)
                 suspicious_reasons = []
                 if ext in SUSPICIOUS_EXTS:
                     suspicious_reasons.append(f"executable extension {ext}")
@@ -141,15 +185,15 @@ def scan_files(paths, limit_files=1000):
                 if looks_random_name(fn):
                     suspicious_reasons.append("random-looking filename")
                 # recent creation in user dirs
-                try:
-                    ctime = p.stat().st_ctime
-                    if time.time() - ctime < 60 * 60 * 24 and suspicious_reasons:
-                        suspicious_reasons.append("recently created")
-                except Exception:
-                    pass
+                if (
+                    time.time() - file_stat.st_ctime < 60 * 60 * 24
+                    and suspicious_reasons
+                ):
+                    suspicious_reasons.append("recently created")
                 if suspicious_reasons:
                     findings.append({
                         "path": str(p),
+                        "size_bytes": file_stat.st_size,
                         "hash_sample": sample_hash,
                         "entropy": round(ent, 3),
                         "reasons": suspicious_reasons
@@ -221,27 +265,54 @@ def scan_startup():
         pass
     return results
 
-def system_scan(cfg):
-    user = getpass.getuser()
-    home = str(Path.home())
-    scan_paths = [
-        str(Path.home() / "Downloads"),
-        str(Path.home() / "Desktop"),
-        str(Path.home() / "Documents"),
-        os.getenv("PROGRAMFILES", ""),
-        os.getenv("PROGRAMFILES(X86)", ""),
-        os.getenv("SYSTEMROOT", ""),
-        os.getenv("LOCALAPPDATA", "")
-    ]
-    scan_paths = [p for p in scan_paths if p]
-    # Deduplicate and ensure existence
-    scan_paths = [p for p in dict.fromkeys(scan_paths) if os.path.exists(p)]
-    file_findings, scanned = scan_files(scan_paths, limit_files=2000)
+def full_scan_paths():
+    if os.name == "nt":
+        get_drive_type = ctypes.windll.kernel32.GetDriveTypeW
+        get_drive_type.argtypes = [ctypes.c_wchar_p]
+        get_drive_type.restype = ctypes.c_uint
+        roots = []
+        for letter in string.ascii_uppercase:
+            root = f"{letter}:\\"
+            if get_drive_type(root) in (2, 3):
+                roots.append(root)
+        if roots:
+            return roots
+        return [Path.home().anchor]
+    return [os.path.abspath(os.sep)]
+
+def system_scan(cfg, full_scan=False, stop_event=None, on_progress=None):
+    scan_errors = {"count": 0, "sample": []}
+    if full_scan:
+        scan_paths = full_scan_paths()
+        limit_files = None
+    else:
+        scan_paths = [
+            str(Path.home() / "Downloads"),
+            str(Path.home() / "Desktop"),
+            str(Path.home() / "Documents"),
+            os.getenv("PROGRAMFILES", ""),
+            os.getenv("PROGRAMFILES(X86)", ""),
+            os.getenv("SYSTEMROOT", ""),
+            os.getenv("LOCALAPPDATA", "")
+        ]
+        scan_paths = [p for p in scan_paths if p]
+        scan_paths = [p for p in dict.fromkeys(scan_paths) if os.path.exists(p)]
+        limit_files = 2000
+    file_findings, scanned = scan_files(
+        scan_paths,
+        limit_files=limit_files,
+        stop_event=stop_event,
+        on_progress=on_progress,
+        scan_errors=scan_errors,
+    )
     proc_findings = scan_processes()
     startup_findings = scan_startup()
     result = {
         "scanned_paths": scan_paths,
         "files_scanned_approx": scanned,
+        "inaccessible_items": scan_errors,
+        "scan_mode": "full" if full_scan else "quick",
+        "cancelled": stop_event.is_set() if stop_event is not None else False,
         "file_findings": file_findings,
         "process_findings": proc_findings,
         "startup_findings": startup_findings,
@@ -253,7 +324,9 @@ def system_scan(cfg):
         "summary": {
             "files_flagged": len(file_findings),
             "processes_flagged": len(proc_findings),
-            "startup_entries": len(startup_findings)
+            "startup_entries": len(startup_findings),
+            "files_scanned": scanned,
+            "scan_mode": result["scan_mode"],
         }
     })
     return result, cfg
@@ -261,6 +334,27 @@ def system_scan(cfg):
 def short_summary(scan_result):
     s = scan_result.get("summary", {})
     return f"{s.get('files_flagged',0)} files, {s.get('processes_flagged',0)} processes, {s.get('startup_entries',0)} startup entries flagged."
+
+def chatbot_reply(message, cfg):
+    cfg.setdefault("history", [])
+    cfg["history"].append({"timestamp": int(time.time()), "input": message})
+    if len(cfg["history"]) > 200:
+        cfg["history"] = cfg["history"][-200:]
+    low = message.lower()
+    if any(k in low for k in ("threat", "virus", "malware", "infect", "suspicious")):
+        last = cfg.get("last_scan", {})
+        if last:
+            return (
+                "I can run a heuristic scan now. My last scan flagged "
+                + short_summary(last)
+            )
+        return "I have no recent scan data. Run a scan to analyze local files and processes."
+    if any(k in low for k in ("hello", "hi", "hey")):
+        return (
+            f"Hello {cfg.get('user_name') or ''}. "
+            "You can choose a file to scan or start a full scan."
+        )
+    return "I noted that. Choose a file to scan or start a full scan."
 
 def cli_main():
     cfg = load_config()
@@ -363,283 +457,590 @@ def cli_main():
                 pass
             continue
         # Otherwise treat as simple conversational reply (very lightweight adaptivity)
-        cfg.setdefault("history", [])
-        cfg["history"].append({"timestamp": int(time.time()), "input": cmd})
-        if len(cfg["history"]) > 200:
-            cfg["history"] = cfg["history"][-200:]
+        reply = chatbot_reply(cmd, cfg)
         save_config(cfg)
-        # Simple adaptive reply based on keywords and last scan
-        reply = None
-        low = cmd.lower()
-        if any(k in low for k in ("threat", "virus", "malware", "infect", "suspicious")):
-            last = cfg.get("last_scan", {})
-            if last:
-                reply = "I can run a heuristic scan now. Type 'scan' to begin. My last scan flagged " + short_summary(last)
-            else:
-                reply = "I have no recent scan data. Type 'scan' and I will analyze local files and processes (report-only)."
-        elif any(k in low for k in ("hello", "hi", "hey")):
-            reply = f"Hello {user_name or ''}. Ask me to 'scan' to check for suspicious files or processes."
-        else:
-            # echo with small suggestion
-            reply = "I noted that. If you want a local system check, type 'scan'."
         print("Assistant:", reply)
         if cfg.get("tts_enabled", True):
             speak(reply)
 
-def gui_main():
-    os.environ.setdefault("TK_SILENCE_DEPRECATION", "1")
-    import tkinter as tk
-    from tkinter import messagebox, scrolledtext, ttk
+WEB_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Razorshield</title>
+<style>
+:root{color-scheme:light;--ink:#172033;--muted:#667085;--line:#e4e9f1;--blue:#2457d6;--pale:#f4f7fb}
+*{box-sizing:border-box}body{margin:0;background:var(--pale);color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+main{max-width:980px;margin:36px auto;padding:0 20px}.top{display:flex;justify-content:space-between;align-items:center;margin-bottom:22px}
+h1{font-size:28px;margin:0}.subtitle{color:var(--muted);margin:3px 0 0}.badge{border:1px solid #b9e2cb;background:#ecfdf3;color:#147343;padding:5px 11px;border-radius:20px;font-size:13px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.card{background:#fff;border:1px solid var(--line);border-radius:14px;padding:20px;box-shadow:0 4px 16px #13213b08}
+.card h2{font-size:17px;margin:0 0 5px}.muted{color:var(--muted);font-size:13px;margin:0 0 15px}
+.actions{display:flex;gap:9px;flex-wrap:wrap}.button{border:0;border-radius:8px;background:var(--blue);color:white;padding:10px 14px;font:inherit;font-weight:600;cursor:pointer}.button.secondary{background:#eaf0ff;color:#1945ad}.button.danger{background:#a82d38}.button:disabled{opacity:.55;cursor:wait}
+input[type=text]{min-width:0;border:1px solid #cfd7e4;border-radius:8px;padding:9px 10px;font:inherit}.profile-row{display:flex;gap:8px;align-items:center}.toggle{display:flex;align-items:center;gap:8px;margin-top:12px;color:var(--muted)}
+.status{margin-top:15px;color:var(--muted);font-size:13px;overflow-wrap:anywhere}.progress{height:7px;background:#edf0f5;border-radius:10px;overflow:hidden;margin-top:8px}.progress span{display:block;width:0;height:100%;background:var(--blue);transition:width .25s}.warning{color:#8a4b08;background:#fff8e7;border-radius:8px;padding:10px;margin-top:10px;font-size:13px}
+.chat{grid-column:1/-1}.messages{height:230px;overflow:auto;border:1px solid var(--line);border-radius:9px;padding:12px;background:#fbfcfe;margin:12px 0}.bubble{max-width:85%;padding:9px 12px;border-radius:12px;margin:7px 0;white-space:pre-wrap;overflow-wrap:anywhere}.bubble.user{margin-left:auto;background:#eaf0ff}.bubble.bot{background:#eef1f5}.chat-form{display:flex;gap:8px}.chat-form input{flex:1}
+.results{grid-column:1/-1}.result-list{padding-left:20px;margin:5px 0 14px}.result-list li{margin:7px 0;overflow-wrap:anywhere}.result-heading{font-weight:700;margin:14px 0 5px}.empty{color:var(--muted)}
+.fineprint{font-size:12px;color:var(--muted);margin:18px 2px 0}
+@media(max-width:680px){main{margin:20px auto}.grid{grid-template-columns:1fr}.chat,.results{grid-column:auto}.top{align-items:flex-start;gap:10px}.profile-row{flex-wrap:wrap}.messages{height:190px}}
+</style>
+</head>
+<body>
+<main>
+  <header class="top">
+    <div><h1>Razorshield</h1><p class="subtitle">Local heuristic scanner · report-only, no files are changed</p></div>
+    <span class="badge">Running on this device</span>
+  </header>
+  <div class="grid">
+    <section class="card">
+      <h2>Scan</h2><p class="muted">Choose one file or scan accessible local drives. Full scans can take a long time.</p>
+      <div class="actions">
+        <label class="button secondary" for="fileInput">Choose a file</label>
+        <input id="fileInput" type="file" hidden>
+        <button id="fullScan" class="button">Start full scan</button>
+        <button id="cancelScan" class="button danger" hidden>Cancel scan</button>
+      </div>
+      <div id="status" class="status">Ready</div>
+      <div class="progress"><span id="progressBar"></span></div>
+      <div id="notice"></div>
+      <div id="lastScan" class="status"></div>
+    </section>
+    <section class="card">
+      <h2>Profile</h2><p class="muted">Set a display name and browser voice replies.</p>
+      <div class="profile-row"><input id="userName" type="text" maxlength="80" placeholder="Your name" aria-label="Your name"><button id="saveProfile" class="button secondary">Save name</button></div>
+      <label class="toggle"><input id="voiceEnabled" type="checkbox"> Read assistant replies aloud</label>
+    </section>
+    <section class="card chat">
+      <h2>Razorshield assistant</h2><p class="muted">Ask about the scan or get help using the controls.</p>
+      <div id="messages" class="messages" aria-live="polite"></div>
+      <form id="chatForm" class="chat-form"><input id="chatInput" type="text" maxlength="1000" placeholder="Type a message..." autocomplete="off" required><button class="button" type="submit">Send</button></form>
+    </section>
+    <section class="card results">
+      <h2>Scan results</h2><div id="results" class="empty">No scan results yet.</div>
+    </section>
+  </div>
+  <p class="fineprint">Heuristic results are not a malware verdict. A clean result does not guarantee a device is safe. Full scans may skip protected or inaccessible items.</p>
+</main>
+<script>
+"use strict";
+const token = "__TOKEN__";
+const statusEl = document.getElementById("status");
+const noticeEl = document.getElementById("notice");
+const resultEl = document.getElementById("results");
+const nameInput = document.getElementById("userName");
+const voiceInput = document.getElementById("voiceEnabled");
+const messagesEl = document.getElementById("messages");
+let latestResultId = 0;
+let voiceEnabled = true;
 
+async function postJson(path, payload) {
+  const response = await fetch(path, {
+    method: "POST",
+    headers: {"Content-Type": "application/json", "X-Razorshield-Token": token},
+    body: JSON.stringify(payload)
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || "Request failed.");
+  return data;
+}
+
+function addMessage(text, who) {
+  const bubble = document.createElement("div");
+  bubble.className = "bubble " + who;
+  bubble.textContent = text;
+  messagesEl.appendChild(bubble);
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+}
+
+function speak(text) {
+  if (voiceEnabled && "speechSynthesis" in window) {
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.speak(new SpeechSynthesisUtterance(text));
+  }
+}
+
+function showResults(result, reportPath) {
+  resultEl.replaceChildren();
+  const mode = result.scan_mode === "file" ? "Selected-file scan" : "Full scan";
+  const header = document.createElement("p");
+  header.className = "result-heading";
+  const flagged = (result.file_findings || []).length
+    + (result.process_findings || []).length
+    + (result.startup_findings || []).length;
+  header.textContent = mode + (result.cancelled ? " stopped" : " complete")
+    + " · " + Number(result.files_scanned_approx || 0).toLocaleString()
+    + " files checked · " + flagged + " heuristic finding(s)";
+  resultEl.appendChild(header);
+  if (reportPath) {
+    const report = document.createElement("p");
+    report.className = "muted";
+    report.textContent = "Detailed report: " + reportPath;
+    resultEl.appendChild(report);
+  }
+  const groups = [
+    ["Flagged files", result.file_findings || [], item =>
+      item.path + " · " + (item.reasons || []).join(", ") + " · entropy " + item.entropy],
+    ["Flagged processes", result.process_findings || [], item =>
+      "PID " + item.pid + " " + item.name + " · " + (item.reasons || []).join(", ")],
+    ["Startup entries", result.startup_findings || [], item =>
+      JSON.stringify(item)]
+  ];
+  let hasFindings = false;
+  for (const [label, items, describe] of groups) {
+    if (!items.length) continue;
+    hasFindings = true;
+    const heading = document.createElement("p");
+    heading.className = "result-heading";
+    heading.textContent = label;
+    const list = document.createElement("ul");
+    list.className = "result-list";
+    for (const item of items.slice(0, 10)) {
+      const row = document.createElement("li");
+      row.textContent = describe(item);
+      list.appendChild(row);
+    }
+    resultEl.append(heading, list);
+  }
+  if (!hasFindings) {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    empty.textContent = "No heuristic findings in the sampled content.";
+    resultEl.appendChild(empty);
+  }
+  const errors = result.inaccessible_items;
+  if (errors && errors.count) {
+    const warning = document.createElement("div");
+    warning.className = "warning";
+    warning.textContent = errors.count + " item(s) could not be read. Some protected or inaccessible locations were skipped."
+      + (errors.sample && errors.sample.length ? " Example: " + errors.sample[0] : "");
+    resultEl.appendChild(warning);
+  }
+}
+
+async function refreshState() {
+  try {
+    const response = await fetch("/api/state", {cache: "no-store"});
+    if (!response.ok) throw new Error("Could not load application status.");
+    const data = await response.json();
+    voiceEnabled = Boolean(data.profile.tts_enabled);
+    if (document.activeElement !== nameInput) nameInput.value = data.profile.user_name || "";
+    voiceInput.checked = voiceEnabled;
+    document.getElementById("fullScan").disabled = data.running;
+    document.getElementById("fileInput").disabled = data.running;
+    document.getElementById("cancelScan").hidden = !data.running;
+    statusEl.textContent = data.running
+      ? "Full scan running · " + Number(data.files_scanned || 0).toLocaleString() + " files checked"
+      : (data.error || "Ready");
+    document.getElementById("progressBar").style.width = data.running
+      ? Math.min(95, 10 + Math.log10(Number(data.files_scanned || 0) + 1) * 15) + "%"
+      : "0%";
+    noticeEl.replaceChildren();
+    if (data.error) {
+      const note = document.createElement("div");
+      note.className = "warning";
+      note.textContent = data.error;
+      noticeEl.appendChild(note);
+    }
+    if (data.last_scan) {
+      const summary = data.last_scan.summary || {};
+      document.getElementById("lastScan").textContent =
+        "Previous scan: " + (summary.scan_mode || "scan") + " · "
+        + Number(summary.files_scanned || 0).toLocaleString() + " files · "
+        + Number(summary.files_flagged || 0) + " file finding(s)";
+    }
+    if (data.last_result && data.result_id !== latestResultId) {
+      latestResultId = data.result_id;
+      showResults(data.last_result, data.report_path);
+    }
+    if (data.running) window.setTimeout(refreshState, 1000);
+  } catch (error) {
+    statusEl.textContent = error.message;
+    window.setTimeout(refreshState, 2500);
+  }
+}
+
+document.getElementById("fullScan").addEventListener("click", async () => {
+  if (!window.confirm("A full scan checks accessible files on local drives and may take a long time. Continue?")) return;
+  try {
+    await postJson("/api/scan", {mode: "full"});
+    statusEl.textContent = "Starting full scan...";
+    refreshState();
+  } catch (error) {
+    statusEl.textContent = error.message;
+  }
+});
+
+document.getElementById("cancelScan").addEventListener("click", async () => {
+  try {
+    await postJson("/api/cancel", {});
+    statusEl.textContent = "Stopping after the current file...";
+  } catch (error) {
+    statusEl.textContent = error.message;
+  }
+});
+
+document.getElementById("fileInput").addEventListener("change", async event => {
+  const file = event.target.files && event.target.files[0];
+  if (!file) return;
+  try {
+    statusEl.textContent = "Scanning selected file...";
+    const bytes = new Uint8Array(await file.slice(0, 65536).arrayBuffer());
+    let binary = "";
+    for (let offset = 0; offset < bytes.length; offset += 8192) {
+      binary += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
+    }
+    const result = await postJson("/api/file-scan", {
+      name: file.name,
+      size: file.size,
+      last_modified_ms: file.lastModified,
+      sample: btoa(binary)
+    });
+    showResults(result, null);
+    statusEl.textContent = "Selected-file scan complete. Only the first 64 KB was analyzed.";
+  } catch (error) {
+    statusEl.textContent = error.message;
+  } finally {
+    event.target.value = "";
+  }
+});
+
+document.getElementById("saveProfile").addEventListener("click", async () => {
+  try {
+    const data = await postJson("/api/profile", {
+      user_name: nameInput.value.trim(),
+      tts_enabled: voiceInput.checked
+    });
+    voiceEnabled = Boolean(data.profile.tts_enabled);
+    statusEl.textContent = "Profile saved.";
+  } catch (error) {
+    statusEl.textContent = error.message;
+  }
+});
+
+voiceInput.addEventListener("change", async () => {
+  try {
+    const data = await postJson("/api/profile", {
+      user_name: nameInput.value.trim(),
+      tts_enabled: voiceInput.checked
+    });
+    voiceEnabled = Boolean(data.profile.tts_enabled);
+  } catch (error) {
+    statusEl.textContent = error.message;
+  }
+});
+
+document.getElementById("chatForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  const input = document.getElementById("chatInput");
+  const message = input.value.trim();
+  if (!message) return;
+  input.value = "";
+  addMessage(message, "user");
+  try {
+    const data = await postJson("/api/chat", {message});
+    addMessage(data.reply, "bot");
+    speak(data.reply);
+  } catch (error) {
+    addMessage("Sorry, the message could not be sent: " + error.message, "bot");
+  }
+});
+
+addMessage("Hello. Choose a file to scan, start a full scan, or ask me a question.", "bot");
+refreshState();
+</script>
+</body>
+</html>"""
+
+def web_main():
     cfg = load_config()
-    cfg = adapt_voice(cfg)
-    root = tk.Tk()
-    root.title("Razorshield Antivirus Assistant")
-    root.geometry("820x620")
-    root.minsize(640, 460)
-    root.configure(background="#f3f5f8")
+    cfg.setdefault("history", [])
+    cfg.setdefault("tts_enabled", True)
+    state = {
+        "cfg": cfg,
+        "running": False,
+        "cancel_event": None,
+        "files_scanned": 0,
+        "last_result": None,
+        "result_id": 0,
+        "report_path": None,
+        "error": None,
+    }
+    state_lock = threading.Lock()
+    token = secrets.token_urlsafe(32)
+    max_request_bytes = SAMPLE_READ * 2 + 8192
 
-    style = ttk.Style(root)
-    style.theme_use("clam")
-    style.configure(".", background="#f3f5f8", foreground="#20242c")
-    style.configure("TFrame", background="#f3f5f8")
-    style.configure("TLabel", background="#f3f5f8", foreground="#20242c")
-    style.configure("TButton", padding=(12, 6))
-    style.configure("TCheckbutton", background="#f3f5f8", foreground="#20242c")
-    style.configure(
-        "TProgressbar",
-        background="#2563eb",
-        troughcolor="#dce1e8",
-    )
-    style.configure("AppTitle.TLabel", font=("Helvetica", 20, "bold"))
-    style.configure("Subtitle.TLabel", foreground="#666666")
+    def public_state():
+        with state_lock:
+            result = state["last_result"]
+            if result is not None:
+                result = dict(result)
+                result["file_findings"] = result["file_findings"][:10]
+                result["process_findings"] = result["process_findings"][:10]
+                result["startup_findings"] = result["startup_findings"][:10]
+            return {
+                "running": state["running"],
+                "files_scanned": state["files_scanned"],
+                "last_result": result,
+                "result_id": state["result_id"],
+                "report_path": state["report_path"],
+                "error": state["error"],
+                "last_scan": copy.deepcopy(state["cfg"].get("last_scan")),
+                "profile": {
+                    "user_name": state["cfg"].get("user_name", ""),
+                    "tts_enabled": state["cfg"].get("tts_enabled", True),
+                },
+            }
 
-    header = ttk.Frame(root, padding=(18, 16, 18, 8))
-    header.pack(fill="x")
-    title_box = ttk.Frame(header)
-    title_box.pack(side="left", fill="x", expand=True)
-    ttk.Label(title_box, text="Razorshield", style="AppTitle.TLabel").pack(anchor="w")
-    ttk.Label(
-        title_box,
-        text="Local heuristic scanner · findings are report-only",
-        style="Subtitle.TLabel",
-    ).pack(anchor="w", pady=(3, 0))
-
-    controls = ttk.Frame(root, padding=(18, 8))
-    controls.pack(fill="x")
-    name_var = tk.StringVar(value=cfg.get("user_name", ""))
-    tts_var = tk.BooleanVar(value=cfg.get("tts_enabled", True))
-    events = queue.Queue()
-
-    ttk.Label(controls, text="Name").pack(side="left")
-    name_entry = ttk.Entry(controls, textvariable=name_var, width=22)
-    name_entry.pack(side="left", padx=(8, 6))
-    name_button = ttk.Button(controls, text="Save name")
-    name_button.pack(side="left")
-    tts_button = ttk.Checkbutton(controls, text="Voice", variable=tts_var)
-    tts_button.pack(side="right")
-
-    actions = ttk.Frame(root, padding=(18, 4, 18, 10))
-    actions.pack(fill="x")
-    scan_button = ttk.Button(actions, text="Start scan")
-    scan_button.pack(side="left")
-    last_scan_button = ttk.Button(actions, text="Last scan")
-    last_scan_button.pack(side="left", padx=(8, 0))
-    profile_button = ttk.Button(actions, text="Profile")
-    profile_button.pack(side="left", padx=(8, 0))
-    help_button = ttk.Button(actions, text="Help")
-    help_button.pack(side="left", padx=(8, 0))
-
-    status_var = tk.StringVar(value="Ready")
-    ttk.Label(root, textvariable=status_var, padding=(18, 4)).pack(anchor="w")
-    progress = ttk.Progressbar(root, mode="indeterminate")
-    progress.pack(fill="x", padx=18, pady=(0, 10))
-
-    output = scrolledtext.ScrolledText(
-        root,
-        wrap="word",
-        height=16,
-        state="disabled",
-        font="TkFixedFont",
-        background="#ffffff",
-        foreground="#20242c",
-        insertbackground="#20242c",
-        padx=10,
-        pady=8,
-    )
-    output.pack(fill="both", expand=True, padx=18, pady=(0, 18))
-
-    scan_running = False
-
-    def append_output(text):
-        output.configure(state="normal")
-        output.insert("end", text.rstrip() + "\n")
-        output.see("end")
-        output.configure(state="disabled")
-
-    def speak_if_enabled(text):
-        if tts_var.get():
-            speak(text)
-
-    def save_name():
-        name = name_var.get().strip()
-        if not name:
-            messagebox.showwarning("Name required", "Enter a name before saving.", parent=root)
-            return
-        cfg["user_name"] = name
+    def full_scan_worker(cancel_event):
         try:
-            save_config(cfg)
-        except OSError as exc:
-            messagebox.showerror("Could not save profile", str(exc), parent=root)
-            return
-        append_output(f"Profile name saved as {name}.")
-        status_var.set(f"Welcome, {name}")
+            with state_lock:
+                scan_cfg = copy.deepcopy(state["cfg"])
 
-    def save_tts_setting():
-        cfg["tts_enabled"] = tts_var.get()
-        try:
-            save_config(cfg)
-        except OSError as exc:
-            messagebox.showerror("Could not save voice setting", str(exc), parent=root)
-            return
-        if not tts_var.get() and engine is not None:
-            engine.stop()
+            def update_progress(files_scanned):
+                with state_lock:
+                    state["files_scanned"] = files_scanned
 
-    def show_last_scan():
-        last = cfg.get("last_scan", {})
-        if not last:
-            append_output("No previous scan recorded.")
-            return
-        timestamp = time.strftime(
-            "%Y-%m-%d %H:%M:%S",
-            time.localtime(last.get("timestamp", 0)),
-        )
-        summary = last.get("summary", {})
-        append_output(
-            f"Last scan at {timestamp}: "
-            f"{summary.get('files_flagged', 0)} files, "
-            f"{summary.get('processes_flagged', 0)} processes, "
-            f"{summary.get('startup_entries', 0)} startup entries flagged."
-        )
-
-    def show_profile():
-        append_output("Saved profile:\n" + json.dumps(cfg, indent=2))
-
-    def show_help():
-        append_output(
-            "Use Start scan to run a report-only heuristic scan. "
-            "Last scan shows the previous summary; Profile displays saved settings. "
-            "The original terminal interface is available with --cli."
-        )
-
-    def display_scan(result, report_path, report_error):
-        timestamp = time.strftime(
-            "%Y-%m-%d %H:%M:%S",
-            time.localtime(result["timestamp"]),
-        )
-        summary = (
-            f"Scan completed at {timestamp}. "
-            f"{len(result['file_findings'])} files, "
-            f"{len(result['process_findings'])} processes, "
-            f"{len(result['startup_findings'])} startup entries flagged."
-        )
-        append_output(summary)
-        if report_path is not None:
-            append_output(f"Detailed report saved to: {report_path}")
-        if report_error:
-            append_output(f"Could not save detailed report: {report_error}")
-        for label, key in (
-            ("Flagged files", "file_findings"),
-            ("Flagged processes", "process_findings"),
-            ("Startup entries", "startup_findings"),
-        ):
-            findings = result[key]
-            if findings:
-                append_output(f"\n{label} (sample):")
-                for finding in findings[:10]:
-                    if key == "file_findings":
-                        append_output(
-                            f"- {finding['path']} | reasons: "
-                            f"{', '.join(finding['reasons'])} | "
-                            f"entropy: {finding['entropy']}"
-                        )
-                    elif key == "process_findings":
-                        append_output(
-                            f"- PID {finding['pid']} {finding['name']} | reasons: "
-                            f"{', '.join(finding['reasons'])} | "
-                            f"exe: {finding.get('exe')}"
-                        )
-                    else:
-                        append_output(f"- {finding}")
-        status_var.set("Scan complete")
-        speak_if_enabled(summary)
-
-    def start_scan():
-        nonlocal scan_running
-        if scan_running:
-            return
-        scan_running = True
-        scan_button.configure(state="disabled")
-        status_var.set("Scanning selected local folders and system information...")
-        progress.start(10)
-        append_output("Starting heuristic scan (report-only)...")
-        speak_if_enabled("Starting scan. I will only report findings, not change anything.")
-
-        def scan_worker():
+            result, updated_cfg = system_scan(
+                scan_cfg,
+                full_scan=True,
+                stop_event=cancel_event,
+                on_progress=update_progress,
+            )
+            report_path = Path.cwd() / f"razorshield_scan_{int(time.time())}.json"
+            scan_error = None
             try:
-                result, updated_cfg = system_scan(copy.deepcopy(cfg))
-                report_path = Path.cwd() / f"razorshield_scan_{int(time.time())}.json"
-                report_error = None
+                report_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+            except OSError as exc:
+                scan_error = f"Could not save detailed report: {exc}"
+                report_path = None
+
+            with state_lock:
+                state["cfg"]["last_scan"] = updated_cfg.get("last_scan", {})
+                state["last_result"] = result
+                state["result_id"] += 1
+                state["report_path"] = str(report_path) if report_path else None
+                state["error"] = scan_error
                 try:
-                    report_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+                    save_config(state["cfg"])
                 except OSError as exc:
-                    report_error = str(exc)
-                    report_path = None
-                events.put(("complete", result, updated_cfg, report_path, report_error))
-            except Exception as exc:
-                events.put(("error", f"{type(exc).__name__}: {exc}"))
+                    state["error"] = f"Scan completed, but profile could not be saved: {exc}"
+        except Exception as exc:
+            with state_lock:
+                state["error"] = f"Scan failed: {type(exc).__name__}: {exc}"
+        finally:
+            with state_lock:
+                state["running"] = False
+                state["cancel_event"] = None
 
-        threading.Thread(target=scan_worker, daemon=True).start()
+    class LocalhostHandler(http.server.BaseHTTPRequestHandler):
+        server_version = "RazorshieldLocal/1.0"
 
-    def poll_events():
-        nonlocal scan_running
-        try:
-            while True:
-                event = events.get_nowait()
-                if event[0] == "complete":
-                    _, result, updated_cfg, report_path, report_error = event
-                    cfg["last_scan"] = updated_cfg.get("last_scan", {})
+        def log_message(self, _format, *_args):
+            return
+
+        def send_json(self, status, payload):
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def local_request(self):
+            host = self.headers.get("Host", "")
+            expected_host = f"127.0.0.1:{self.server.server_port}"
+            if self.client_address[0] not in ("127.0.0.1", "::1") or host != expected_host:
+                self.send_json(403, {"error": "Requests must come from this local browser."})
+                return False
+            origin = self.headers.get("Origin")
+            if origin:
+                parsed_origin = urllib.parse.urlsplit(origin)
+                if parsed_origin.scheme != "http" or parsed_origin.netloc != expected_host:
+                    self.send_json(403, {"error": "Cross-origin requests are not allowed."})
+                    return False
+            return True
+
+        def do_GET(self):
+            if not self.local_request():
+                return
+            if self.path == "/":
+                body = WEB_PAGE.replace("__TOKEN__", token).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header(
+                    "Content-Security-Policy",
+                    "default-src 'none'; script-src 'unsafe-inline'; "
+                    "style-src 'unsafe-inline'; connect-src 'self';",
+                )
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/api/state":
+                self.send_json(200, public_state())
+            else:
+                self.send_json(404, {"error": "Not found."})
+
+        def do_POST(self):
+            if not self.local_request():
+                return
+            if self.headers.get("X-Razorshield-Token") != token:
+                self.send_json(403, {"error": "Invalid request token."})
+                return
+            if not self.headers.get("Content-Type", "").startswith("application/json"):
+                self.send_json(415, {"error": "Expected a JSON request."})
+                return
+            try:
+                content_length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self.send_json(400, {"error": "Invalid content length."})
+                return
+            if content_length < 0 or content_length > max_request_bytes:
+                self.send_json(413, {"error": "Request is too large."})
+                return
+            try:
+                payload = json.loads(self.rfile.read(content_length))
+            except (UnicodeDecodeError, ValueError):
+                self.send_json(400, {"error": "Request body must be valid JSON."})
+                return
+            if not isinstance(payload, dict):
+                self.send_json(400, {"error": "Request body must be a JSON object."})
+                return
+
+            if self.path == "/api/profile":
+                name = payload.get("user_name", "")
+                tts_enabled = payload.get("tts_enabled")
+                if not isinstance(name, str) or len(name.strip()) > 80:
+                    self.send_json(400, {"error": "Name must be 80 characters or fewer."})
+                    return
+                if not isinstance(tts_enabled, bool):
+                    self.send_json(400, {"error": "Voice setting must be true or false."})
+                    return
+                with state_lock:
+                    state["cfg"]["user_name"] = name.strip()
+                    state["cfg"]["tts_enabled"] = tts_enabled
                     try:
-                        save_config(cfg)
+                        save_config(state["cfg"])
                     except OSError as exc:
-                        append_output(f"Could not save scan summary: {exc}")
-                    display_scan(result, report_path, report_error)
-                else:
-                    append_output(f"Scan failed: {event[1]}")
-                    status_var.set("Scan failed")
-                    messagebox.showerror("Scan failed", event[1], parent=root)
-                scan_running = False
-                scan_button.configure(state="normal")
-                progress.stop()
-        except queue.Empty:
-            pass
-        root.after(100, poll_events)
+                        self.send_json(500, {"error": f"Could not save profile: {exc}"})
+                        return
+                self.send_json(200, {
+                    "profile": {"user_name": name.strip(), "tts_enabled": tts_enabled}
+                })
+                return
 
-    name_button.configure(command=save_name)
-    tts_button.configure(command=save_tts_setting)
-    scan_button.configure(command=start_scan)
-    last_scan_button.configure(command=show_last_scan)
-    profile_button.configure(command=show_profile)
-    help_button.configure(command=show_help)
+            if self.path == "/api/chat":
+                message = payload.get("message")
+                if not isinstance(message, str) or not message.strip() or len(message) > 1000:
+                    self.send_json(400, {"error": "Message must be 1–1000 characters."})
+                    return
+                with state_lock:
+                    reply = chatbot_reply(message.strip(), state["cfg"])
+                    try:
+                        save_config(state["cfg"])
+                    except OSError as exc:
+                        self.send_json(500, {"error": f"Could not save chat history: {exc}"})
+                        return
+                self.send_json(200, {"reply": reply})
+                return
 
-    append_output("Hello. Choose Start scan to check for suspicious files and processes.")
-    if cfg.get("user_name"):
-        status_var.set(f"Welcome, {cfg['user_name']}")
-    root.after(100, poll_events)
-    root.update_idletasks()
-    root.deiconify()
-    root.lift()
-    root.mainloop()
+            if self.path == "/api/file-scan":
+                name = payload.get("name")
+                sample_text = payload.get("sample")
+                file_size = payload.get("size")
+                modified_ms = payload.get("last_modified_ms", 0)
+                if not isinstance(name, str) or not isinstance(sample_text, str):
+                    self.send_json(400, {"error": "A filename and file sample are required."})
+                    return
+                if (
+                    not isinstance(file_size, int)
+                    or isinstance(file_size, bool)
+                    or file_size < 0
+                    or not isinstance(modified_ms, (int, float))
+                ):
+                    self.send_json(400, {"error": "Invalid file metadata."})
+                    return
+                safe_name = name.replace("\\", "/").rsplit("/", 1)[-1][:255] or "selected file"
+                try:
+                    sample = base64.b64decode(sample_text, validate=True)
+                except (ValueError, TypeError):
+                    self.send_json(400, {"error": "File sample must be valid base64."})
+                    return
+                if len(sample) > SAMPLE_READ:
+                    self.send_json(413, {"error": "Only the first 64 KB can be analyzed."})
+                    return
+                finding = scan_file_sample(
+                    safe_name,
+                    sample,
+                    file_size,
+                    modified_ms / 1000 if modified_ms else None,
+                )
+                result = {
+                    "scan_mode": "file",
+                    "timestamp": int(time.time()),
+                    "files_scanned_approx": 1,
+                    "cancelled": False,
+                    "file_findings": [finding] if finding["reasons"] else [],
+                    "process_findings": [],
+                    "startup_findings": [],
+                }
+                self.send_json(200, result)
+                return
+
+            if self.path == "/api/scan":
+                if payload.get("mode") != "full":
+                    self.send_json(400, {"error": "Only full scans are supported."})
+                    return
+                with state_lock:
+                    if state["running"]:
+                        self.send_json(409, {"error": "A full scan is already running."})
+                        return
+                    cancel_event = threading.Event()
+                    state["running"] = True
+                    state["cancel_event"] = cancel_event
+                    state["files_scanned"] = 0
+                    state["error"] = None
+                    worker = threading.Thread(
+                        target=full_scan_worker,
+                        args=(cancel_event,),
+                        daemon=True,
+                    )
+                    worker.start()
+                self.send_json(202, {"started": True})
+                return
+
+            if self.path == "/api/cancel":
+                with state_lock:
+                    if state["cancel_event"] is not None:
+                        state["cancel_event"].set()
+                self.send_json(200, {"cancelling": state["running"]})
+                return
+
+            self.send_json(404, {"error": "Not found."})
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), LocalhostHandler)
+    server.daemon_threads = True
+    address = f"http://127.0.0.1:{server.server_port}/"
+    print(f"Razorshield is available at {address}")
+    print("Keep this terminal open while using the app. Press Ctrl+C to stop.")
+    try:
+        opened = webbrowser.open(address)
+    except webbrowser.Error as exc:
+        opened = False
+        print(f"Could not open a browser automatically: {exc}")
+    if not opened:
+        print(f"Open this address manually: {address}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopping Razorshield.")
+    finally:
+        server.server_close()
 
 
 def main():
@@ -653,7 +1054,7 @@ def main():
     if args.cli:
         cli_main()
     else:
-        gui_main()
+        web_main()
 
 
 if __name__ == "__main__":
