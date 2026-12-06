@@ -6,21 +6,25 @@ import math
 import hashlib
 import getpass
 from pathlib import Path
-import pyttsx3 # type: ignore
-import psutil # type: ignore
-import winreg
+
+try:
+    import pyttsx3
+except ImportError:
+    pyttsx3 = None
+
+try:
+    import psutil
+except ImportError:
+    psutil = None
+
+try:
+    import winreg
+except ImportError:
+    winreg = None
 
 # razorshield_chatbot.py
 # Minimal TTS chatbot + simple adaptive profile + non-destructive local "threat scan" heuristics.
 # Intended as a safe prototype: it only reports suspicious findings, does not modify or delete anything.
-
-
-# Optional dependencies
-try:
-    pass
-except Exception as e:
-    print("Missing dependencies. Install with: pip install pyttsx3 psutil")
-    raise
 
 # Windows-only registry access for startup checks
 IS_WINDOWS = sys.platform.startswith("win")
@@ -38,10 +42,13 @@ SUSPICIOUS_EXTS = {".exe", ".dll", ".scr", ".msi", ".ps1", ".bat", ".cmd", ".vbs
 TEMP_DIRS = {os.getenv("TEMP", ""), os.getenv("TMP", ""), str(Path.home() / "AppData" / "Local" / "Temp")}
 ENTROPY_THRESHOLD = 7.5
 
-engine = pyttsx3.init()
-engine.setProperty("volume", 0.9)
+engine = pyttsx3.init() if pyttsx3 is not None else None
+if engine is not None:
+    engine.setProperty("volume", 0.9)
 
 def speak(text):
+    if engine is None:
+        return
     engine.say(text)
     engine.runAndWait()
 
@@ -64,7 +71,8 @@ def adapt_voice(cfg):
     except Exception:
         cpu = 10.0
     rate = int(base_rate * (1.0 + (cpu / 200.0)))
-    engine.setProperty("rate", rate)
+    if engine is not None:
+        engine.setProperty("rate", rate)
     cfg["voice_rate"] = base_rate
     return cfg
 
@@ -293,7 +301,8 @@ def main():
             speak("Profile displayed.")
             continue
         if cmd.lower() == "speak off":
-            engine.stop()
+            if engine is not None:
+                engine.stop()
             cfg["tts_enabled"] = False
             save_config(cfg)
             print("TTS disabled.")
