@@ -1,10 +1,14 @@
+import argparse
+import copy
 import os 
+import queue
 import sys
 import json
 import time
 import math
 import hashlib
 import getpass
+import threading
 from pathlib import Path
 
 try:
@@ -258,7 +262,7 @@ def short_summary(scan_result):
     s = scan_result.get("summary", {})
     return f"{s.get('files_flagged',0)} files, {s.get('processes_flagged',0)} processes, {s.get('startup_entries',0)} startup entries flagged."
 
-def main():
+def cli_main():
     cfg = load_config()
     cfg = adapt_voice(cfg)
     user_name = cfg.get("user_name") or ""
@@ -381,6 +385,257 @@ def main():
         print("Assistant:", reply)
         if cfg.get("tts_enabled", True):
             speak(reply)
+
+def gui_main():
+    import tkinter as tk
+    from tkinter import messagebox, scrolledtext, ttk
+
+    cfg = load_config()
+    cfg = adapt_voice(cfg)
+    root = tk.Tk()
+    root.title("Razorshield Antivirus Assistant")
+    root.geometry("820x620")
+    root.minsize(640, 460)
+
+    style = ttk.Style(root)
+    style.configure("AppTitle.TLabel", font=("Helvetica", 20, "bold"))
+    style.configure("Subtitle.TLabel", foreground="#666666")
+
+    header = ttk.Frame(root, padding=(18, 16, 18, 8))
+    header.pack(fill="x")
+    title_box = ttk.Frame(header)
+    title_box.pack(side="left", fill="x", expand=True)
+    ttk.Label(title_box, text="Razorshield", style="AppTitle.TLabel").pack(anchor="w")
+    ttk.Label(
+        title_box,
+        text="Local heuristic scanner · findings are report-only",
+        style="Subtitle.TLabel",
+    ).pack(anchor="w", pady=(3, 0))
+
+    controls = ttk.Frame(root, padding=(18, 8))
+    controls.pack(fill="x")
+    name_var = tk.StringVar(value=cfg.get("user_name", ""))
+    tts_var = tk.BooleanVar(value=cfg.get("tts_enabled", True))
+    events = queue.Queue()
+
+    ttk.Label(controls, text="Name").pack(side="left")
+    name_entry = ttk.Entry(controls, textvariable=name_var, width=22)
+    name_entry.pack(side="left", padx=(8, 6))
+    name_button = ttk.Button(controls, text="Save name")
+    name_button.pack(side="left")
+    tts_button = ttk.Checkbutton(controls, text="Voice", variable=tts_var)
+    tts_button.pack(side="right")
+
+    actions = ttk.Frame(root, padding=(18, 4, 18, 10))
+    actions.pack(fill="x")
+    scan_button = ttk.Button(actions, text="Start scan")
+    scan_button.pack(side="left")
+    last_scan_button = ttk.Button(actions, text="Last scan")
+    last_scan_button.pack(side="left", padx=(8, 0))
+    profile_button = ttk.Button(actions, text="Profile")
+    profile_button.pack(side="left", padx=(8, 0))
+    help_button = ttk.Button(actions, text="Help")
+    help_button.pack(side="left", padx=(8, 0))
+
+    status_var = tk.StringVar(value="Ready")
+    ttk.Label(root, textvariable=status_var, padding=(18, 4)).pack(anchor="w")
+    progress = ttk.Progressbar(root, mode="indeterminate")
+    progress.pack(fill="x", padx=18, pady=(0, 10))
+
+    output = scrolledtext.ScrolledText(
+        root,
+        wrap="word",
+        height=16,
+        state="disabled",
+        font="TkFixedFont",
+        padx=10,
+        pady=8,
+    )
+    output.pack(fill="both", expand=True, padx=18, pady=(0, 18))
+
+    scan_running = False
+
+    def append_output(text):
+        output.configure(state="normal")
+        output.insert("end", text.rstrip() + "\n")
+        output.see("end")
+        output.configure(state="disabled")
+
+    def speak_if_enabled(text):
+        if tts_var.get():
+            speak(text)
+
+    def save_name():
+        name = name_var.get().strip()
+        if not name:
+            messagebox.showwarning("Name required", "Enter a name before saving.", parent=root)
+            return
+        cfg["user_name"] = name
+        try:
+            save_config(cfg)
+        except OSError as exc:
+            messagebox.showerror("Could not save profile", str(exc), parent=root)
+            return
+        append_output(f"Profile name saved as {name}.")
+        status_var.set(f"Welcome, {name}")
+
+    def save_tts_setting():
+        cfg["tts_enabled"] = tts_var.get()
+        try:
+            save_config(cfg)
+        except OSError as exc:
+            messagebox.showerror("Could not save voice setting", str(exc), parent=root)
+            return
+        if not tts_var.get() and engine is not None:
+            engine.stop()
+
+    def show_last_scan():
+        last = cfg.get("last_scan", {})
+        if not last:
+            append_output("No previous scan recorded.")
+            return
+        timestamp = time.strftime(
+            "%Y-%m-%d %H:%M:%S",
+            time.localtime(last.get("timestamp", 0)),
+        )
+        summary = last.get("summary", {})
+        append_output(
+            f"Last scan at {timestamp}: "
+            f"{summary.get('files_flagged', 0)} files, "
+            f"{summary.get('processes_flagged', 0)} processes, "
+            f"{summary.get('startup_entries', 0)} startup entries flagged."
+        )
+
+    def show_profile():
+        append_output("Saved profile:\n" + json.dumps(cfg, indent=2))
+
+    def show_help():
+        append_output(
+            "Use Start scan to run a report-only heuristic scan. "
+            "Last scan shows the previous summary; Profile displays saved settings. "
+            "The original terminal interface is available with --cli."
+        )
+
+    def display_scan(result, report_path, report_error):
+        timestamp = time.strftime(
+            "%Y-%m-%d %H:%M:%S",
+            time.localtime(result["timestamp"]),
+        )
+        summary = (
+            f"Scan completed at {timestamp}. "
+            f"{len(result['file_findings'])} files, "
+            f"{len(result['process_findings'])} processes, "
+            f"{len(result['startup_findings'])} startup entries flagged."
+        )
+        append_output(summary)
+        if report_path is not None:
+            append_output(f"Detailed report saved to: {report_path}")
+        if report_error:
+            append_output(f"Could not save detailed report: {report_error}")
+        for label, key in (
+            ("Flagged files", "file_findings"),
+            ("Flagged processes", "process_findings"),
+            ("Startup entries", "startup_findings"),
+        ):
+            findings = result[key]
+            if findings:
+                append_output(f"\n{label} (sample):")
+                for finding in findings[:10]:
+                    if key == "file_findings":
+                        append_output(
+                            f"- {finding['path']} | reasons: "
+                            f"{', '.join(finding['reasons'])} | "
+                            f"entropy: {finding['entropy']}"
+                        )
+                    elif key == "process_findings":
+                        append_output(
+                            f"- PID {finding['pid']} {finding['name']} | reasons: "
+                            f"{', '.join(finding['reasons'])} | "
+                            f"exe: {finding.get('exe')}"
+                        )
+                    else:
+                        append_output(f"- {finding}")
+        status_var.set("Scan complete")
+        speak_if_enabled(summary)
+
+    def start_scan():
+        nonlocal scan_running
+        if scan_running:
+            return
+        scan_running = True
+        scan_button.configure(state="disabled")
+        status_var.set("Scanning selected local folders and system information...")
+        progress.start(10)
+        append_output("Starting heuristic scan (report-only)...")
+        speak_if_enabled("Starting scan. I will only report findings, not change anything.")
+
+        def scan_worker():
+            try:
+                result, updated_cfg = system_scan(copy.deepcopy(cfg))
+                report_path = Path.cwd() / f"razorshield_scan_{int(time.time())}.json"
+                report_error = None
+                try:
+                    report_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+                except OSError as exc:
+                    report_error = str(exc)
+                    report_path = None
+                events.put(("complete", result, updated_cfg, report_path, report_error))
+            except Exception as exc:
+                events.put(("error", f"{type(exc).__name__}: {exc}"))
+
+        threading.Thread(target=scan_worker, daemon=True).start()
+
+    def poll_events():
+        nonlocal scan_running
+        try:
+            while True:
+                event = events.get_nowait()
+                if event[0] == "complete":
+                    _, result, updated_cfg, report_path, report_error = event
+                    cfg["last_scan"] = updated_cfg.get("last_scan", {})
+                    try:
+                        save_config(cfg)
+                    except OSError as exc:
+                        append_output(f"Could not save scan summary: {exc}")
+                    display_scan(result, report_path, report_error)
+                else:
+                    append_output(f"Scan failed: {event[1]}")
+                    status_var.set("Scan failed")
+                    messagebox.showerror("Scan failed", event[1], parent=root)
+                scan_running = False
+                scan_button.configure(state="normal")
+                progress.stop()
+        except queue.Empty:
+            pass
+        root.after(100, poll_events)
+
+    name_button.configure(command=save_name)
+    tts_button.configure(command=save_tts_setting)
+    scan_button.configure(command=start_scan)
+    last_scan_button.configure(command=show_last_scan)
+    profile_button.configure(command=show_profile)
+    help_button.configure(command=show_help)
+
+    append_output("Hello. Choose Start scan to check for suspicious files and processes.")
+    if cfg.get("user_name"):
+        status_var.set(f"Welcome, {cfg['user_name']}")
+    root.after(100, poll_events)
+    root.mainloop()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Razorshield local heuristic scanner")
+    parser.add_argument(
+        "--cli",
+        action="store_true",
+        help="use the original terminal assistant instead of the desktop window",
+    )
+    args = parser.parse_args()
+    if args.cli:
+        cli_main()
+    else:
+        gui_main()
+
 
 if __name__ == "__main__":
     main()

@@ -10,8 +10,14 @@ On macOS, install the Python dependencies with:
 /usr/bin/python3 -m pip install --user -r "Razorshield Antivirus Backup/requirements.txt"
 ```
 
-Then start the assistant with:
+Then start the desktop UI with:
 
 ```sh
 /usr/bin/python3 "Razorshield Antivirus Backup/Razorshield Backup"
+```
+
+To use the original terminal interface instead, add `--cli`:
+
+```sh
+/usr/bin/python3 "Razorshield Antivirus Backup/Razorshield Backup" --cli
 ```
