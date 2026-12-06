@@ -397,8 +397,20 @@ def gui_main():
     root.title("Razorshield Antivirus Assistant")
     root.geometry("820x620")
     root.minsize(640, 460)
+    root.configure(background="#f3f5f8")
 
     style = ttk.Style(root)
+    style.theme_use("clam")
+    style.configure(".", background="#f3f5f8", foreground="#20242c")
+    style.configure("TFrame", background="#f3f5f8")
+    style.configure("TLabel", background="#f3f5f8", foreground="#20242c")
+    style.configure("TButton", padding=(12, 6))
+    style.configure("TCheckbutton", background="#f3f5f8", foreground="#20242c")
+    style.configure(
+        "TProgressbar",
+        background="#2563eb",
+        troughcolor="#dce1e8",
+    )
     style.configure("AppTitle.TLabel", font=("Helvetica", 20, "bold"))
     style.configure("Subtitle.TLabel", foreground="#666666")
 
@@ -449,6 +461,9 @@ def gui_main():
         height=16,
         state="disabled",
         font="TkFixedFont",
+        background="#ffffff",
+        foreground="#20242c",
+        insertbackground="#20242c",
         padx=10,
         pady=8,
     )
@@ -621,6 +636,9 @@ def gui_main():
     if cfg.get("user_name"):
         status_var.set(f"Welcome, {cfg['user_name']}")
     root.after(100, poll_events)
+    root.update_idletasks()
+    root.deiconify()
+    root.lift()
     root.mainloop()
 
 
